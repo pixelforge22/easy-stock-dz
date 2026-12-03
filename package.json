@@ -1,0 +1,29 @@
+{
+  "name": "sahl-dz-monorepo",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Sahl DZ - Shared PC Desktop & Web POS, Inventory, and Algerian Invoicing Suite",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "dev:api": "npm --workspace=@sahl/api run dev",
+    "dev:web": "npm --workspace=@sahl/web run dev",
+    "dev:desktop": "npm --workspace=@sahl/desktop run dev",
+    "dev:desktop:starter": "npm --workspace=@sahl/desktop run dev:starter",
+    "dev:desktop:pro": "npm --workspace=@sahl/desktop run dev:pro",
+    "dev:desktop:enterprise": "npm --workspace=@sahl/desktop run dev:enterprise",
+    "build": "npm --workspace=@sahl/shared run build && npm --workspace=@sahl/db run build && npm --workspace=@sahl/api run build && npm --workspace=@sahl/web run build && npm --workspace=@sahl/desktop run build",
+    "build:editions": "npm run build && npm --workspace=@sahl/desktop run build:editions",
+    "test": "npm --workspace=@sahl/shared run test && npm --workspace=@sahl/db run test",
+    "typecheck": "npm --workspace=@sahl/shared run typecheck && npm --workspace=@sahl/db run typecheck && npm --workspace=@sahl/api run typecheck && npm --workspace=@sahl/web run typecheck && npm --workspace=@sahl/desktop run typecheck"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.2",
+    "vitest": "^3.1.1"
+  },
+  "allowScripts": {
+    "electron@35.7.5": true
+  }
+}

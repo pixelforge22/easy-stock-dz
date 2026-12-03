@@ -1,0 +1,24 @@
+{
+  "edition": "ENTERPRISE",
+  "name": "Easy Multi-Branch",
+  "defaultLicenseKey": "EASY-ENT-DZ01-0943",
+  "maxWarehouses": 999,
+  "maxUsers": 999,
+  "features": {
+    "pos_basic": true,
+    "inventory_basic": true,
+    "algerian_invoicing": true,
+    "excel_io": true,
+    "purchases_wac": true,
+    "serial_imei": true,
+    "expiry_lots": true,
+    "installments": true,
+    "restaurant_tables": true,
+    "visual_designer": true,
+    "desktop_offline_db": true,
+    "multi_tier_pricing": true,
+    "multi_branch": true,
+    "audit_logs": true,
+    "desktop_sync": true
+  }
+}

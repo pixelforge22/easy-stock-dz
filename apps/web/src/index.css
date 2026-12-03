@@ -1,0 +1,36 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --easy-canvas: #fffcf5;
+    --easy-surface: #ffffff;
+    --easy-border: #fde68a;
+    --easy-ink: #1c1917;
+    --easy-muted: #78716c;
+    --easy-accent: #ea580c;
+    --easy-highlight: #facc15;
+  }
+
+  body {
+    font-family: 'Inter', 'Cairo', system-ui, -apple-system, sans-serif;
+    background-color: var(--easy-canvas);
+    color: var(--easy-ink);
+  }
+
+  [dir='rtl'] body {
+    font-family: 'Cairo', 'Inter', system-ui, -apple-system, sans-serif;
+  }
+
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+@media print {
+  .no-print {
+    display: none !important;
+  }
+  .print-only {
+    display: block !important;
+  }
+}

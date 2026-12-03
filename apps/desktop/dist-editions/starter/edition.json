@@ -1,0 +1,24 @@
+{
+  "edition": "STARTER",
+  "name": "Easy Starter",
+  "defaultLicenseKey": "EASY-STR-DZ01-0787",
+  "maxWarehouses": 1,
+  "maxUsers": 2,
+  "features": {
+    "pos_basic": true,
+    "inventory_basic": true,
+    "algerian_invoicing": true,
+    "excel_io": true,
+    "purchases_wac": false,
+    "serial_imei": false,
+    "expiry_lots": false,
+    "installments": false,
+    "restaurant_tables": false,
+    "visual_designer": false,
+    "desktop_offline_db": false,
+    "multi_tier_pricing": false,
+    "multi_branch": false,
+    "audit_logs": false,
+    "desktop_sync": false
+  }
+}

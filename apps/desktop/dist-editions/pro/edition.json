@@ -1,0 +1,24 @@
+{
+  "edition": "PRO",
+  "name": "Easy Pro (PC + Web)",
+  "defaultLicenseKey": "EASY-PRO-DZ01-1005",
+  "maxWarehouses": 2,
+  "maxUsers": 5,
+  "features": {
+    "pos_basic": true,
+    "inventory_basic": true,
+    "algerian_invoicing": true,
+    "excel_io": true,
+    "purchases_wac": true,
+    "serial_imei": true,
+    "expiry_lots": true,
+    "installments": true,
+    "restaurant_tables": true,
+    "visual_designer": true,
+    "desktop_offline_db": true,
+    "multi_tier_pricing": false,
+    "multi_branch": false,
+    "audit_logs": false,
+    "desktop_sync": false
+  }
+}
