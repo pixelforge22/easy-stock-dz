@@ -4,7 +4,7 @@ services:
     runtime: node
     plan: free
     region: frankfurt
-    buildCommand: npm ci && npm --workspace=@sahl/shared run build && npm --workspace=@sahl/db run build && npm --workspace=@sahl/api run build
+    buildCommand: npm install --include=dev && npm --workspace=@sahl/shared run build && npm --workspace=@sahl/db run build && npm --workspace=@sahl/api run build
     startCommand: node apps/api/dist/server.js
     healthCheckPath: /health
     envVars:
