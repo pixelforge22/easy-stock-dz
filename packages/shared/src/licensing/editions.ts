@@ -17,12 +17,16 @@ export type EditionFeatureKey =
   | 'audit_logs'
   | 'desktop_sync';
 
+export type LicenseBillingModel = 'LIFETIME';
+
 export interface EditionDefinition {
   id: AppEdition;
   code: 'STR' | 'PRO' | 'ENT';
   nameEn: string;
   nameFr: string;
   nameAr: string;
+  billingModel: LicenseBillingModel;
+  priceDzd: number;
   maxWarehouses: number;
   maxUsers: number;
   features: Record<EditionFeatureKey, boolean>;
@@ -35,6 +39,8 @@ export const EDITIONS: Record<AppEdition, EditionDefinition> = {
     nameEn: 'Easy Starter',
     nameFr: 'Easy Starter',
     nameAr: 'إيزي — البداية (Starter)',
+    billingModel: 'LIFETIME',
+    priceDzd: 29000,
     maxWarehouses: 1,
     maxUsers: 2,
     features: {
@@ -61,6 +67,8 @@ export const EDITIONS: Record<AppEdition, EditionDefinition> = {
     nameEn: 'Easy Pro (PC + Web)',
     nameFr: 'Easy Pro (PC + Web)',
     nameAr: 'إيزي برو (PC + Web)',
+    billingModel: 'LIFETIME',
+    priceDzd: 49000,
     maxWarehouses: 2,
     maxUsers: 5,
     features: {
@@ -87,6 +95,8 @@ export const EDITIONS: Record<AppEdition, EditionDefinition> = {
     nameEn: 'Easy Multi-Branch',
     nameFr: 'Easy Multi-Dépôts',
     nameAr: 'إيزي للشركات والفروع',
+    billingModel: 'LIFETIME',
+    priceDzd: 98000,
     maxWarehouses: 999,
     maxUsers: 999,
     features: {
@@ -136,8 +146,15 @@ export function generateLicenseKey(edition: AppEdition, tenantSeed = 'DZ01'): st
   return `EASY-${code}-${cleanSeed}-${checksum}`;
 }
 
+import { verifyLicenseKey } from './license.js';
+
 export function validateLicenseKey(key: string): AppEdition | null {
   const trimmed = key.trim().toUpperCase();
+  if (trimmed.startsWith('PF2-')) {
+    const res = verifyLicenseKey(trimmed, { expectedApp: 'EASY_STOCK' });
+    return res.valid && res.edition ? res.edition : null;
+  }
+
   const match = /^EASY-(STR|PRO|ENT)-([A-Z0-9]{2,6})-(\d{4})$/.exec(trimmed);
   if (!match) return null;
 

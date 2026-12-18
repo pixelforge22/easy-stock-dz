@@ -1,8 +1,10 @@
 import {
   AppEdition,
+  AuthenticatedUser,
   calculateInvoiceTotals,
   calculateNewWac,
   CompanyProfile,
+  createAllPermissions,
   DEFAULT_ALGERIAN_TIMBRE_BRACKETS,
   DocumentType,
   EDITIONS,
@@ -12,17 +14,22 @@ import {
   hasEditionFeature,
   InvoiceTemplate,
   LicenseState,
+  normalizeMachineId,
+  normalizePermissions,
   PaymentMethod,
   roundDzd,
   SalesLineInput,
+  StationMode,
   TaxRegime,
   TvaRate,
+  UserPermissions,
   UserRole,
   validateLicenseKey,
+  verifyLicenseKey,
 } from '@sahl/shared';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { runInTransaction, SqliteConnection } from './client.js';
-import { hashSecret } from './seed.js';
+import { hashSecret, verifySecret } from './seed.js';
 
 export interface CreateSaleRequest {
   docType: DocumentType;
@@ -166,13 +173,63 @@ export class SahlRepository {
     };
   }
 
-  activateLicense(licenseKey: string, actor?: { userId?: string; userName?: string }): LicenseState {
-    const edition = validateLicenseKey(licenseKey);
-    if (!edition) {
-      throw new Error('Invalid Easy license key');
-    }
-    const now = new Date().toISOString();
+  private ensureRedeemedKeysTable(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS redeemed_license_keys (
+        key_hash TEXT PRIMARY KEY,
+        edition TEXT NOT NULL,
+        machine_code TEXT,
+        redeemed_at TEXT NOT NULL
+      )
+    `);
+  }
+
+  activateLicense(
+    licenseKey: string,
+    actor?: { userId?: string; userName?: string },
+    options?: { machineId?: string | null; requireOneTime?: boolean },
+  ): LicenseState {
     const normalized = licenseKey.trim().toUpperCase();
+    let edition: AppEdition | null = null;
+    let machineCode: string | null = options?.machineId
+      ? normalizeMachineId(options.machineId)
+      : null;
+
+    if (normalized.startsWith('PF2-')) {
+      const check = verifyLicenseKey(normalized, {
+        expectedApp: 'EASY_STOCK',
+        machineId: options?.machineId,
+      });
+      if (!check.valid || !check.edition) {
+        throw new Error(check.reason ?? 'Invalid Easy license key');
+      }
+      edition = check.edition;
+      machineCode = check.machineCode ?? machineCode;
+    } else {
+      edition = validateLicenseKey(normalized);
+      if (!edition) {
+        throw new Error('Invalid Easy license key');
+      }
+    }
+
+    this.ensureRedeemedKeysTable();
+    const keyHash = createHash('sha256').update(normalized).digest('hex');
+    const existing = this.db
+      .prepare('SELECT key_hash FROM redeemed_license_keys WHERE key_hash = ? LIMIT 1')
+      .get<{ key_hash: string }>(keyHash);
+
+    if (existing && options?.requireOneTime) {
+      throw new Error('This one-time activation code has already been redeemed');
+    }
+
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT OR IGNORE INTO redeemed_license_keys (key_hash, edition, machine_code, redeemed_at)
+         VALUES (?, ?, ?, ?)`,
+      )
+      .run(keyHash, edition, machineCode, now);
+
     this.db
       .prepare(
         `INSERT INTO license_state (id, edition, license_key, activated_at, updated_at)
@@ -182,6 +239,7 @@ export class SahlRepository {
       .run(edition, normalized, now, now);
     this.logAudit(actor?.userId, actor?.userName, 'ACTIVATE_LICENSE', 'LICENSE', edition, {
       licenseKey: normalized,
+      machineCode,
     });
     return this.getLicenseState();
   }
@@ -189,6 +247,142 @@ export class SahlRepository {
   switchEdition(edition: AppEdition, actor?: { userId?: string; userName?: string }): LicenseState {
     const key = generateLicenseKey(edition, 'DZ01');
     return this.activateLicense(key, actor);
+  }
+
+  saveVerifiedOnlineLicense(
+    edition: AppEdition,
+    maskedKey: string,
+    actor?: { userId?: string; userName?: string },
+  ): LicenseState {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO license_state (id, edition, license_key, activated_at, updated_at)
+         VALUES ('default', ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET edition=excluded.edition, license_key=excluded.license_key, activated_at=excluded.activated_at, updated_at=excluded.updated_at`,
+      )
+      .run(edition, maskedKey, now, now);
+    this.logAudit(actor?.userId, actor?.userName, 'ONLINE_LICENSE_VERIFIED', 'LICENSE', edition, {
+      maskedKey,
+    });
+    return this.getLicenseState();
+  }
+
+  getSecurityState(): {
+    hwidHash: string;
+    leaseEnvelope: string;
+    lastMonotonicTs: number;
+    updatedAt: string;
+  } | null {
+    const row = this.db
+      .prepare(
+        'SELECT hwid_hash, lease_envelope, last_monotonic_ts, updated_at FROM security_state WHERE id = ?',
+      )
+      .get<{
+        hwid_hash: string;
+        lease_envelope: string;
+        last_monotonic_ts: number;
+        updated_at: string;
+      }>('default');
+    if (!row) return null;
+    return {
+      hwidHash: row.hwid_hash,
+      leaseEnvelope: row.lease_envelope,
+      lastMonotonicTs: Number(row.last_monotonic_ts),
+      updatedAt: row.updated_at,
+    };
+  }
+
+  saveSecurityState(hwidHash: string, leaseEnvelope: string, monotonicTs: number): void {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO security_state (id, hwid_hash, lease_envelope, last_monotonic_ts, updated_at)
+         VALUES ('default', ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           hwid_hash = excluded.hwid_hash,
+           lease_envelope = excluded.lease_envelope,
+           last_monotonic_ts = MAX(security_state.last_monotonic_ts, excluded.last_monotonic_ts),
+           updated_at = excluded.updated_at`,
+      )
+      .run(hwidHash, leaseEnvelope, monotonicTs, now);
+  }
+
+  clearSecurityState(): void {
+    this.db.prepare(`DELETE FROM security_state WHERE id = 'default'`).run();
+    this.db
+      .prepare(
+        `UPDATE license_state SET license_key = '', edition = 'STARTER', updated_at = ? WHERE id = 'default'`,
+      )
+      .run(new Date().toISOString());
+  }
+
+  getLanConfig(): {
+    hostEnabled: boolean;
+    hostPort: number;
+    pairingCode: string;
+    stationMode: StationMode;
+    masterUrl: string;
+  } {
+    const row = this.db
+      .prepare(
+        'SELECT host_enabled, host_port, pairing_code, station_mode, master_url FROM lan_config WHERE id = ?',
+      )
+      .get<Record<string, unknown>>('default');
+    if (!row) {
+      const pairingCode = String(100000 + (randomBytes(3).readUIntBE(0, 3) % 900000));
+      const now = new Date().toISOString();
+      this.db
+        .prepare(
+          `INSERT INTO lan_config (id, host_enabled, host_port, pairing_code, station_mode, master_url, updated_at)
+           VALUES ('default', 0, 4321, ?, 'FULL', '', ?)`,
+        )
+        .run(pairingCode, now);
+      return {
+        hostEnabled: false,
+        hostPort: 4321,
+        pairingCode,
+        stationMode: 'FULL',
+        masterUrl: '',
+      };
+    }
+    return {
+      hostEnabled: Boolean(row.host_enabled),
+      hostPort: Number(row.host_port || 4321),
+      pairingCode: String(row.pairing_code || ''),
+      stationMode: String(row.station_mode || 'FULL') as StationMode,
+      masterUrl: String(row.master_url || ''),
+    };
+  }
+
+  updateLanConfig(patch: {
+    hostEnabled?: boolean;
+    hostPort?: number;
+    pairingCode?: string;
+    stationMode?: StationMode;
+    masterUrl?: string;
+  }) {
+    const current = this.getLanConfig();
+    const next = {
+      hostEnabled: patch.hostEnabled ?? current.hostEnabled,
+      hostPort: patch.hostPort ?? current.hostPort,
+      pairingCode: patch.pairingCode ?? current.pairingCode,
+      stationMode: patch.stationMode ?? current.stationMode,
+      masterUrl: patch.masterUrl ?? current.masterUrl,
+    };
+    this.db
+      .prepare(
+        `UPDATE lan_config SET host_enabled = ?, host_port = ?, pairing_code = ?, station_mode = ?, master_url = ?, updated_at = ? WHERE id = 'default'`,
+      )
+      .run(
+        next.hostEnabled ? 1 : 0,
+        next.hostPort,
+        next.pairingCode,
+        next.stationMode,
+        next.masterUrl,
+        new Date().toISOString(),
+      );
+    return next;
   }
 
   getCompanyProfile(): CompanyProfile {
@@ -257,35 +451,363 @@ export class SahlRepository {
     return merged;
   }
 
-  authenticateUser(usernameOrPin: string, secret: string, mode: 'PASSWORD' | 'PIN' = 'PASSWORD') {
-    const hashed = hashSecret(secret);
-    const row =
-      mode === 'PIN'
-        ? this.db
-            .prepare(
-              'SELECT id, username, full_name, role, branch_id FROM users WHERE pin_hash = ? AND active = 1 LIMIT 1',
-            )
-            .get<Record<string, unknown>>(hashed)
-        : this.db
-            .prepare(
-              'SELECT id, username, full_name, role, branch_id FROM users WHERE username = ? AND password_hash = ? AND active = 1 LIMIT 1',
-            )
-            .get<Record<string, unknown>>(usernameOrPin, hashed);
-
-    if (!row) return null;
+  private mapUserRow(row: Record<string, unknown>): AuthenticatedUser {
+    const role = String(row.role) as UserRole;
+    const isOwner = Boolean(row.is_owner) || role === 'ADMIN';
+    let parsedPerms: unknown = null;
+    try {
+      parsedPerms = row.permissions_json ? JSON.parse(String(row.permissions_json)) : null;
+    } catch {
+      parsedPerms = null;
+    }
     return {
       id: String(row.id),
       username: String(row.username),
       fullName: String(row.full_name),
-      role: String(row.role) as UserRole,
+      role,
+      isOwner,
+      permissions: normalizePermissions(parsedPerms, role, isOwner),
       branchId: String(row.branch_id),
+      active: Boolean(row.active ?? 1),
     };
   }
 
-  listUsers() {
-    return this.db
-      .prepare('SELECT id, username, full_name, role, branch_id, active, created_at FROM users ORDER BY created_at ASC')
-      .all();
+  authenticateUser(
+    usernameOrPin: string,
+    secret: string,
+    mode: 'PASSWORD' | 'PIN' = 'PASSWORD',
+  ): AuthenticatedUser | null {
+    if (!secret || !secret.trim()) return null;
+    if (mode === 'PIN') {
+      const rows = this.db
+        .prepare(
+          'SELECT id, username, full_name, role, is_owner, permissions_json, pin_hash, branch_id, active FROM users WHERE active = 1',
+        )
+        .all<Record<string, unknown>>();
+      for (const row of rows) {
+        const check = verifySecret(secret, String(row.pin_hash ?? ''));
+        if (check.valid) {
+          if (check.needsRehash) {
+            this.db
+              .prepare('UPDATE users SET pin_hash = ? WHERE id = ?')
+              .run(hashSecret(secret), String(row.id));
+          }
+          return this.mapUserRow(row);
+        }
+      }
+      return null;
+    }
+
+    const row = this.db
+      .prepare(
+        'SELECT id, username, full_name, role, is_owner, permissions_json, password_hash, branch_id, active FROM users WHERE LOWER(username) = LOWER(?) AND active = 1 LIMIT 1',
+      )
+      .get<Record<string, unknown>>(usernameOrPin.trim());
+
+    if (!row) return null;
+    const check = verifySecret(secret, String(row.password_hash ?? ''));
+    if (!check.valid) return null;
+    if (check.needsRehash) {
+      this.db
+        .prepare('UPDATE users SET password_hash = ? WHERE id = ?')
+        .run(hashSecret(secret), String(row.id));
+    }
+    return this.mapUserRow(row);
+  }
+
+  getUserById(id: string): AuthenticatedUser | null {
+    const row = this.db
+      .prepare(
+        'SELECT id, username, full_name, role, is_owner, permissions_json, branch_id, active FROM users WHERE id = ? LIMIT 1',
+      )
+      .get<Record<string, unknown>>(id);
+    return row ? this.mapUserRow(row) : null;
+  }
+
+  listUsers(): Array<AuthenticatedUser & { createdAt: string }> {
+    const rows = this.db
+      .prepare(
+        'SELECT id, username, full_name, role, is_owner, permissions_json, branch_id, active, created_at FROM users ORDER BY is_owner DESC, created_at ASC',
+      )
+      .all<Record<string, unknown>>();
+    return rows.map((r) => ({ ...this.mapUserRow(r), createdAt: String(r.created_at) }));
+  }
+
+  hasOwnerAccount(): boolean {
+    const row = this.db
+      .prepare('SELECT COUNT(*) AS cnt FROM users WHERE is_owner = 1 AND active = 1')
+      .get<{ cnt: number }>();
+    return (row?.cnt ?? 0) > 0;
+  }
+
+  setupOwnerAccount(input: {
+    businessName?: string;
+    fullName: string;
+    username: string;
+    password: string;
+    pin?: string;
+  }): AuthenticatedUser {
+    if (this.hasOwnerAccount()) {
+      throw new Error('Owner account is already configured.');
+    }
+    const username = input.username.trim().toLowerCase();
+    if (!username || username.length < 2) {
+      throw new Error('Username must be at least 2 characters.');
+    }
+    if (!input.password || input.password.length < 4) {
+      throw new Error('Password must be at least 4 characters.');
+    }
+    const fullName = input.fullName.trim();
+    if (!fullName) {
+      throw new Error('Owner full name is required.');
+    }
+    const pin = (input.pin ?? '').trim();
+    if (pin && pin.length < 4) {
+      throw new Error('PIN must be at least 4 digits.');
+    }
+
+    const businessName = (input.businessName ?? '').trim();
+    if (businessName) {
+      const now = new Date().toISOString();
+      this.db
+        .prepare('UPDATE company_profiles SET business_name = ?, updated_at = ? WHERE id = ?')
+        .run(businessName, now, 'company-default');
+    }
+
+    const owner = this.createUser(
+      {
+        username,
+        fullName,
+        password: input.password,
+        pin: pin || undefined,
+        role: 'ADMIN',
+        isOwner: true,
+        permissions: createAllPermissions(),
+      },
+      { userName: fullName },
+    );
+
+    this.logAudit(owner.id, owner.fullName, 'SETUP_OWNER', 'USER', owner.id, {
+      username,
+      businessName: businessName || undefined,
+    });
+    return owner;
+  }
+
+  updateOwnProfile(
+    userId: string,
+    patch: {
+      username?: string;
+      fullName?: string;
+      password?: string;
+      pin?: string;
+    },
+  ): AuthenticatedUser {
+    const current = this.getUserById(userId);
+    if (!current || !current.active) {
+      throw new Error('Account not found or inactive.');
+    }
+    if (patch.username !== undefined) {
+      const nextUsername = patch.username.trim().toLowerCase();
+      if (nextUsername.length < 2) {
+        throw new Error('Username must be at least 2 characters.');
+      }
+      if (nextUsername !== current.username.toLowerCase()) {
+        const dup = this.db
+          .prepare('SELECT id FROM users WHERE LOWER(username) = LOWER(?) AND id != ? LIMIT 1')
+          .get(nextUsername, userId);
+        if (dup) {
+          throw new Error(`Username "${nextUsername}" is already taken.`);
+        }
+        this.db.prepare('UPDATE users SET username = ? WHERE id = ?').run(nextUsername, userId);
+      }
+    }
+    const nextFullName = patch.fullName?.trim() || current.fullName;
+    this.db.prepare('UPDATE users SET full_name = ? WHERE id = ?').run(nextFullName, userId);
+
+    if (patch.password && patch.password.length > 0) {
+      if (patch.password.length < 4) {
+        throw new Error('Password must be at least 4 characters.');
+      }
+      this.db
+        .prepare('UPDATE users SET password_hash = ? WHERE id = ?')
+        .run(hashSecret(patch.password), userId);
+    }
+    if (patch.pin && patch.pin.trim().length > 0) {
+      const cleanPin = patch.pin.trim();
+      if (cleanPin.length < 4) {
+        throw new Error('PIN must be at least 4 digits.');
+      }
+      this.db
+        .prepare('UPDATE users SET pin_hash = ? WHERE id = ?')
+        .run(hashSecret(cleanPin), userId);
+    }
+
+    this.logAudit(userId, nextFullName, 'UPDATE_OWN_PROFILE', 'USER', userId, {
+      usernameChanged: Boolean(
+        patch.username && patch.username.trim().toLowerCase() !== current.username.toLowerCase(),
+      ),
+      passwordChanged: Boolean(patch.password),
+      pinChanged: Boolean(patch.pin),
+    });
+    return this.getUserById(userId)!;
+  }
+
+  createUser(
+    input: {
+      username: string;
+      fullName: string;
+      password: string;
+      pin?: string;
+      role?: UserRole;
+      isOwner?: boolean;
+      permissions?: Partial<UserPermissions>;
+      branchId?: string;
+    },
+    actor?: { userId?: string; userName?: string },
+    limits?: { allowMultiUser?: boolean; maxEmployees?: number },
+  ): AuthenticatedUser {
+    const username = input.username.trim().toLowerCase();
+    if (!username || username.length < 2) {
+      throw new Error('Username must be at least 2 characters');
+    }
+    if (!input.password || input.password.length < 4) {
+      throw new Error('Password must be at least 4 characters');
+    }
+    const existing = this.db
+      .prepare('SELECT id FROM users WHERE LOWER(username) = LOWER(?) LIMIT 1')
+      .get(username);
+    if (existing) {
+      throw new Error(`Username "${username}" already exists`);
+    }
+    const isOwner = Boolean(input.isOwner);
+    if (!isOwner && limits) {
+      if (limits.allowMultiUser === false) {
+        throw new Error('Multi-user employee accounts are disabled on your license.');
+      }
+      if (typeof limits.maxEmployees === 'number' && limits.maxEmployees > 0) {
+        const totalRow = this.db
+          .prepare('SELECT COUNT(*) AS cnt FROM users WHERE active = 1')
+          .get<{ cnt: number }>();
+        const totalActive = totalRow?.cnt ?? 0;
+        if (totalActive >= limits.maxEmployees) {
+          throw new Error(
+            `License employee limit reached (${totalActive}/${limits.maxEmployees}). Upgrade your license to add more staff.`,
+          );
+        }
+      }
+    }
+    const id = `user-${randomUUID().slice(0, 8)}`;
+    const role: UserRole = isOwner ? 'ADMIN' : (input.role ?? 'CASHIER');
+    const permissions = isOwner
+      ? createAllPermissions()
+      : normalizePermissions(input.permissions, role, false);
+    const pin = (input.pin ?? '').trim() || String(1000 + (randomBytes(2).readUInt16BE(0) % 9000));
+    const now = new Date().toISOString();
+
+    this.db
+      .prepare(
+        `INSERT INTO users (id, username, full_name, role, is_owner, permissions_json, pin_hash, password_hash, branch_id, active, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`,
+      )
+      .run(
+        id,
+        username,
+        input.fullName.trim() || username,
+        role,
+        isOwner ? 1 : 0,
+        JSON.stringify(permissions),
+        hashSecret(pin),
+        hashSecret(input.password),
+        input.branchId ?? 'branch-main',
+        now,
+      );
+
+    this.logAudit(actor?.userId, actor?.userName, 'CREATE_USER', 'USER', id, {
+      username,
+      role,
+      isOwner,
+      permissions,
+    });
+    return this.getUserById(id)!;
+  }
+
+  updateUser(
+    id: string,
+    patch: {
+      fullName?: string;
+      password?: string;
+      pin?: string;
+      role?: UserRole;
+      permissions?: Partial<UserPermissions>;
+      active?: boolean;
+    },
+    actor?: { userId?: string; userName?: string },
+  ): AuthenticatedUser {
+    const current = this.getUserById(id);
+    if (!current) throw new Error('User not found');
+
+    if (current.isOwner && patch.active === false) {
+      const ownerCount = this.db
+        .prepare('SELECT COUNT(*) AS cnt FROM users WHERE is_owner = 1 AND active = 1')
+        .get<{ cnt: number }>();
+      if ((ownerCount?.cnt ?? 0) <= 1) {
+        throw new Error('Cannot deactivate the last active owner account');
+      }
+    }
+
+    const nextFullName = patch.fullName?.trim() || current.fullName;
+    const nextRole = current.isOwner ? 'ADMIN' : (patch.role ?? current.role);
+    const nextPerms = current.isOwner
+      ? createAllPermissions()
+      : patch.permissions
+        ? normalizePermissions({ ...current.permissions, ...patch.permissions }, nextRole, false)
+        : current.permissions;
+    const nextActive = patch.active ?? current.active;
+
+    this.db
+      .prepare(
+        `UPDATE users SET full_name = ?, role = ?, permissions_json = ?, active = ? WHERE id = ?`,
+      )
+      .run(nextFullName, nextRole, JSON.stringify(nextPerms), nextActive ? 1 : 0, id);
+
+    if (patch.password && patch.password.length >= 4) {
+      this.db
+        .prepare('UPDATE users SET password_hash = ? WHERE id = ?')
+        .run(hashSecret(patch.password), id);
+    }
+    if (patch.pin && patch.pin.trim().length >= 4) {
+      this.db
+        .prepare('UPDATE users SET pin_hash = ? WHERE id = ?')
+        .run(hashSecret(patch.pin.trim()), id);
+    }
+
+    this.logAudit(actor?.userId, actor?.userName, 'UPDATE_USER', 'USER', id, {
+      fullName: nextFullName,
+      role: nextRole,
+      active: nextActive,
+      permissionsUpdated: Boolean(patch.permissions),
+      passwordChanged: Boolean(patch.password),
+    });
+    return this.getUserById(id)!;
+  }
+
+  deleteUser(id: string, actor?: { userId?: string; userName?: string }): { deleted: boolean } {
+    const current = this.getUserById(id);
+    if (!current) throw new Error('User not found');
+    if (current.isOwner) {
+      const ownerCount = this.db
+        .prepare('SELECT COUNT(*) AS cnt FROM users WHERE is_owner = 1 AND active = 1')
+        .get<{ cnt: number }>();
+      if ((ownerCount?.cnt ?? 0) <= 1) {
+        throw new Error('Cannot delete the last active owner account');
+      }
+    }
+    this.db.prepare('UPDATE users SET active = 0 WHERE id = ?').run(id);
+    this.logAudit(actor?.userId, actor?.userName, 'DEACTIVATE_USER', 'USER', id, {
+      username: current.username,
+    });
+    return { deleted: true };
   }
 
   listBranchesAndWarehouses() {
@@ -695,6 +1217,18 @@ export class SahlRepository {
     if (req.lines.length === 0) {
       throw new Error('Cannot create sales document with zero lines');
     }
+    for (const line of req.lines) {
+      if (!Number.isFinite(line.quantity) || line.quantity <= 0) {
+        throw new Error(`Invalid quantity for product ${line.productName}`);
+      }
+      if (!Number.isFinite(line.unitPriceHtDzd) || line.unitPriceHtDzd < 0) {
+        throw new Error(`Invalid unit price for product ${line.productName}`);
+      }
+      const disc = line.discountPercent ?? 0;
+      if (!Number.isFinite(disc) || disc < 0 || disc > 100) {
+        throw new Error(`Invalid discount (${disc}%) for product ${line.productName}`);
+      }
+    }
     const license = this.getLicenseState();
     if (
       req.paymentMethod === 'INSTALLMENT' &&
@@ -713,6 +1247,28 @@ export class SahlRepository {
       const warehouseId = req.warehouseId ?? 'wh-main';
       const customerId = req.customerId ?? 'cust-walkin';
       const cashboxId = req.cashboxId ?? 'cash-main';
+
+      // Prevent overselling stock on inventory-deducting documents
+      if (req.docType !== 'DEVIS' && req.docType !== 'AVOIR') {
+        const qtyByProd = new Map<string, { name: string; qty: number }>();
+        for (const l of req.lines) {
+          const prev = qtyByProd.get(l.productId);
+          qtyByProd.set(l.productId, { name: l.productName, qty: (prev?.qty ?? 0) + l.quantity });
+        }
+        for (const [productId, { name, qty }] of qtyByProd.entries()) {
+          const prodRow = this.db
+            .prepare(
+              `SELECT p.is_restaurant_item, COALESCE(ws.quantity, 0) AS qty
+               FROM products p
+               LEFT JOIN warehouse_stocks ws ON ws.product_id = p.id AND ws.warehouse_id = ?
+               WHERE p.id = ?`,
+            )
+            .get<{ is_restaurant_item: number; qty: number }>(warehouseId, productId);
+          if (prodRow && !prodRow.is_restaurant_item && prodRow.qty < qty) {
+            throw new Error(`Insufficient stock for "${name}": available ${prodRow.qty}, requested ${qty}`);
+          }
+        }
+      }
 
       const computed = calculateInvoiceTotals({
         lines: req.lines,
@@ -1149,6 +1705,9 @@ export class SahlRepository {
     cashboxId = 'cash-main',
     actor?: { userId?: string; userName?: string },
   ) {
+    if (!Number.isFinite(amountDzd) || amountDzd <= 0) {
+      throw new Error('Installment payment amount must be greater than zero');
+    }
     return runInTransaction(this.db, () => {
       const row = this.db
         .prepare(
@@ -1258,6 +1817,9 @@ export class SahlRepository {
     input: { branchId?: string; cashboxId?: string; category: string; amountDzd: number; description: string },
     actor?: { userId?: string; userName?: string },
   ) {
+    if (!Number.isFinite(input.amountDzd) || input.amountDzd <= 0) {
+      throw new Error('Expense amount must be greater than zero');
+    }
     return runInTransaction(this.db, () => {
       const id = randomUUID();
       const now = new Date().toISOString();
@@ -1412,6 +1974,68 @@ export class SahlRepository {
     return this.db
       .prepare('SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT ?')
       .all(limit);
+  }
+
+  getOwnerMonitorSnapshot() {
+    const recentSales = this.db
+      .prepare(
+        `SELECT s.id, s.doc_number, s.doc_type, s.payment_method, s.net_payable_dzd, s.estimated_profit_dzd,
+                s.created_at, s.user_id, COALESCE(u.full_name, u.username, 'Unknown') AS user_name,
+                COALESCE(c.name, 'Walk-in') AS customer_name
+         FROM sales_documents s
+         LEFT JOIN users u ON u.id = s.user_id
+         LEFT JOIN customers c ON c.id = s.customer_id
+         ORDER BY s.created_at DESC
+         LIMIT 20`,
+      )
+      .all<Record<string, unknown>>();
+
+    const openShifts = this.db
+      .prepare(
+        `SELECT sh.id, sh.cashbox_id, sh.user_id, COALESCE(u.full_name, u.username, 'Unknown') AS user_name,
+                sh.opened_at, sh.opening_amount_dzd, sh.status
+         FROM cashbox_shifts sh
+         LEFT JOIN users u ON u.id = sh.user_id
+         WHERE sh.status = 'OPEN'
+         ORDER BY sh.opened_at DESC`,
+      )
+      .all<Record<string, unknown>>();
+
+    const revenueByEmployee = this.db
+      .prepare(
+        `SELECT COALESCE(s.user_id, 'unknown') AS user_id,
+                COALESCE(u.full_name, u.username, 'Unknown') AS user_name,
+                COUNT(s.id) AS sales_count,
+                COALESCE(SUM(s.net_payable_dzd), 0) AS revenue_dzd,
+                COALESCE(SUM(s.estimated_profit_dzd), 0) AS profit_dzd
+         FROM sales_documents s
+         LEFT JOIN users u ON u.id = s.user_id
+         WHERE s.doc_type != 'DEVIS' AND s.doc_type != 'AVOIR'
+         GROUP BY s.user_id, u.full_name, u.username
+         ORDER BY revenue_dzd DESC`,
+      )
+      .all<Record<string, unknown>>();
+
+    const recentStockMovements = this.db
+      .prepare(
+        `SELECT sm.id, sm.product_id, COALESCE(p.name_fr, p.name_ar, sm.product_id) AS product_name,
+                sm.movement_type, sm.quantity_delta, sm.reference_type, sm.note, sm.created_at,
+                COALESCE(u.full_name, u.username, 'System') AS user_name
+         FROM stock_movements sm
+         LEFT JOIN products p ON p.id = sm.product_id
+         LEFT JOIN users u ON u.id = sm.created_by
+         ORDER BY sm.created_at DESC
+         LIMIT 20`,
+      )
+      .all<Record<string, unknown>>();
+
+    return {
+      serverTime: new Date().toISOString(),
+      recentSales,
+      openShifts,
+      revenueByEmployee,
+      recentStockMovements,
+    };
   }
 
   getPendingSyncOutbox(limit = 50) {

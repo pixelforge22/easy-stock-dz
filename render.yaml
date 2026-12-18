@@ -1,0 +1,18 @@
+services:
+  - type: web
+    name: easy-stock-api
+    runtime: node
+    plan: free
+    region: frankfurt
+    buildCommand: npm ci && npm --workspace=@sahl/shared run build && npm --workspace=@sahl/db run build && npm --workspace=@sahl/api run build
+    startCommand: node apps/api/dist/server.js
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DATABASE_URL
+        sync: false
+      - key: LICENSE_PRIVATE_KEY_PEM
+        sync: false
+      - key: LICENSE_ADMIN_TOKEN
+        sync: false

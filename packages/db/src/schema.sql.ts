@@ -45,6 +45,8 @@ CREATE TABLE IF NOT EXISTS users (
   username TEXT NOT NULL UNIQUE,
   full_name TEXT NOT NULL,
   role TEXT NOT NULL,
+  is_owner INTEGER NOT NULL DEFAULT 0,
+  permissions_json TEXT NOT NULL DEFAULT '{}',
   pin_hash TEXT NOT NULL,
   password_hash TEXT NOT NULL,
   branch_id TEXT NOT NULL REFERENCES branches(id),
@@ -351,5 +353,23 @@ CREATE TABLE IF NOT EXISTS sync_outbox (
   synced INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL,
   synced_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS security_state (
+  id TEXT PRIMARY KEY,
+  hwid_hash TEXT NOT NULL,
+  lease_envelope TEXT NOT NULL,
+  last_monotonic_ts INTEGER NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS lan_config (
+  id TEXT PRIMARY KEY,
+  host_enabled INTEGER NOT NULL DEFAULT 0,
+  host_port INTEGER NOT NULL DEFAULT 4321,
+  pairing_code TEXT NOT NULL DEFAULT '',
+  station_mode TEXT NOT NULL DEFAULT 'FULL',
+  master_url TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL
 );
 `;
